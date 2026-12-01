@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Samatti 채팅 코어 설계 초안</title>
+  <style>
+    body { max-width: 960px; margin: 40px auto; padding: 0 20px; font: 16px/1.7 system-ui, sans-serif; color: #20252c; }
+    h1, h2, h3 { line-height: 1.35; }
+    section { margin-block: 36px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 10px; border: 1px solid #cdd3da; text-align: left; vertical-align: top; }
+    th { background: #f1f4f7; }
+    pre { padding: 16px; overflow-x: auto; background: #f1f4f7; }
+    code { font-family: ui-monospace, monospace; }
+    a { color: #174eab; }
+  </style>
+</head>
+<body>
+<article id="chat-core-design" data-doc-type="architecture-proposal" data-status="draft" data-owner="samatti">
+  <header>
+    <h1>Samatti 채팅 코어 설계 초안</h1>
+    <p><time datetime="2026-10-22">2026-10-22</time> · 설계 논의용 초안. 아래 제안은 사용자 확정 요구사항과 구분한다.</p>
+    <p>목적: 일반 메신저의 1:1 대화와 그룹 채팅 규칙을 재사용 가능한 Rust 라이브러리로 제공한다.</p>
+  </header>
+
+  <section id="requirements">
+    <h2>1. 확정된 범위와 제안</h2>
+    <table>
+      <thead><tr><th scope="col">항목</th><th scope="col">내용</th><th scope="col">상태</th></tr></thead>
+      <tbody>
+        <tr><td>언어</td><td>Rust</td><td>사용자 확정</td></tr>
+        <tr><td>제품 모델</td><td>일반 메신저: 1:1 대화와 그룹 채팅</td><td>사용자 확정</td></tr>
+        <tr><td>배포 단위</td><td>재사용 라이브러리. 전송·DB 구현은 외부에서 연결</td><td>사용자 확정</td></tr>
+        <tr><td>실행 모델</td><td>동기식 순수 도메인 함수. 런타임, I/O, 작업 스케줄링은 호출자가 담당</td><td>제안</td></tr>
+        <tr><td>메시지 보장</td><td>저장 후 성공 응답, 방 단위 순서, 재시도 중복 방지, 재접속 시 이력 복구</td><td>제안. 저장·전달 어댑터의 계약 충족 필요</td></tr>
+        <tr><td>초기 규모</td><td>동시 접속 수, 방 크기, 메시지 처리량, 지연 목표</td><td>미정. 성능 수치 보장 없음</td></tr>
+      </tbody>
+    </table>
+    <p>첫 구현 후보는 대화 생성, 그룹 멤버 관리, 텍스트 메시지 전송, 이력 접근 권한이다. 읽음 커서는 다음 단계 후보로 두고, 수정·삭제·차단·첨부파일·반응·검색·종단간 암호화의 지원 여부와 시점은 별도로 결정한다.</p>
+  </section>
+
+  <section id="boundaries">
+    <h2>2. 책임 경계 제안</h2>
+    <pre><code>클라이언트
+    ↕ WebSocket / HTTP / 기타 전송
+서버 애플리케이션
+    ├─ 인증된 사용자 식별, 입력 크기 제한, 요청 제한
+    ├─ 상태 조회 → 코어 호출 → 원자적 저장 → 성공 응답
+    ├─ 저장된 이벤트 전달, 재시도, 재접속 동기화
+    └─ Rust 채팅 코어
+         ├─ 대화·멤버십·메시지 타입
+         ├─ 명령 검증과 권한 판정
+         ├─ 변경안과 도메인 이벤트 생성
+         └─ 순서·버전·멱등성 계약
+
+저장 어댑터 / 이벤트 전달 어댑터 / 시계·ID 생성기
+    └─ 서버 애플리케이션이 선택하고 연결</code></pre>
+    <p>코어는 소켓, SQL, HTTP 상태 코드, JWT, 연결 풀, 전역 상태, 백그라운드 작업을 소유하지 않는다. 인증된 주체와 현재 시각, 새 식별자는 명시적 입력으로 받는다. 사용자의 존재·초대 동의 등 외부 사실을 검증하는 책임은 서버에 있고, 방 멤버 권한 판정은 코어에 있다.</p>
+    <p>저장소를 호출하는 비동기 서비스 계층이 필요해지면 별도 계층으로 추가한다. 첫 단계에서는 단일 라이브러리 내부 모듈로 시작하고, 실제 소비자가 생긴 뒤 crate 분리를 결정한다.</p>
+    <p>온라인 상태·타이핑·세션·하트비트는 일시적인 실행 상태로 분리한다. 사용자, 기기, 접속 세션을 같은 식별자로 취급하지 않는다.</p>
+  </section>
+
+  <section id="model">
+    <h2>3. 도메인 모델 제안</h2>
+    <table>
+      <thead><tr><th scope="col">타입</th><th scope="col">의미와 제약</th></tr></thead>
+      <tbody>
+        <tr><td><code>UserId / RoomId / MessageId</code></td><td>서로 혼용할 수 없는 타입. 내부 표현과 생성 알고리즘은 미정이며 생성은 외부 책임.</td></tr>
+        <tr><td><code>Room</code></td><td>Direct 또는 Group. 메타데이터, 현재 멤버십, 변경 버전, 마지막 이벤트 순번. 전체 메시지 이력을 메모리에 포함하지 않는다.</td></tr>
+        <tr><td><code>Membership</code></td><td>사용자, 역할, 참여·퇴장 이력. 퇴장 후 재가입을 이전 참여와 구분한다. 이력 공개 정책에 필요한 경계를 보존한다.</td></tr>
+        <tr><td><code>Message</code></td><td>방, 발신자, 메시지 ID, 본문, 서버 부여 시각, 방 이벤트 순번. 시각과 ID를 정렬의 근거로 사용하지 않는다.</td></tr>
+        <tr><td><code>OperationId</code></td><td>클라이언트가 재시도 동안 유지하는 명령 식별자. 멱등성 범위는 방 + 인증된 사용자 + OperationId.</td></tr>
+        <tr><td><code>RoomVersion</code></td><td>방 변경 명령의 동시성 제어용 버전. 성공한 변경 묶음마다 증가한다.</td></tr>
+        <tr><td><code>RoomSequence</code></td><td>방의 영속 이벤트마다 증가하는 순번. 메시지 외 멤버십 이벤트도 포함하므로 화면의 메시지 번호는 연속일 필요가 없다.</td></tr>
+        <tr><td><code>ReadCursor</code> (후속 후보)</td><td>사용자별 마지막 읽은 순번. 여러 기기의 갱신은 최댓값으로 병합한다. 읽음과 기기 수신 확인은 구분한다.</td></tr>
+      </tbody>
+    </table>
+    <p>Direct는 서로 다른 두 사용자의 고정 대화로 제안한다. 같은 사용자 쌍에 대화를 하나만 허용할지, 여러 개 허용할지는 미정이다. 하나만 허용한다면 사용자 쌍의 순서를 정규화한 고유 키를 저장소에서 원자적으로 보장해야 한다.</p>
+    <p>Group은 초기에는 Owner와 Member만 두는 안을 제안한다. 활성 방에는 Owner가 한 명 있어야 하며, Owner의 퇴장은 소유권 이전 또는 마지막 멤버의 방 종료와 함께 처리한다. 초대·추방·재가입과 이력 열람 정책은 구현 전에 확정한다.</p>
+  </section>
+
+  <section id="api">
+    <h2>4. 공개 API 방향</h2>
+    <p>아래는 책임을 설명하는 의사 시그니처이며 컴파일 가능한 구현이나 확정 API가 아니다.</p>
+    <pre><code>decide(snapshot, authenticated_actor, command, context, policy)
+    → Result&lt;ChangeSet, DomainError&gt;
+
+authorize_history(snapshot, authenticated_actor, requested_range, policy)
+    → Result&lt;AuthorizedRange, DomainError&gt;
+
+ChangeSet
+    expected_room_version
+    room_and_membership_changes
+    message_changes
+    ordered_events
+    operation_receipt</code></pre>
+    <p><code>snapshot</code>은 필요한 방 상태와 해당 명령의 대상 데이터를 담는다. 서버가 일관된 스냅샷을 제공해야 한다. <code>decide</code>는 입력 상태를 직접 변경하거나 이벤트를 발행하지 않는다. 같은 입력에는 같은 변경안 또는 같은 오류를 반환한다. 시각·식별자·정책도 입력에 포함한다.</p>
+    <p><code>ChangeSet</code>은 저장될 변경의 제안이다. 반환 자체는 성공한 전송이나 저장을 의미하지 않는다. 신규 방 생성은 예상 버전 비교 대신 방이 아직 없다는 생성 조건을 사용한다. 멱등성 영수증은 저장 어댑터가 중복 요청을 판별하고 기존 결과를 반환하는 데 사용한다.</p>
+    <p>초기 모듈 후보: <code>identity</code>, <code>room</code>, <code>membership</code>, <code>message</code>, <code>command</code>, <code>event</code>, <code>policy</code>, <code>error</code>. 저장소 trait의 구체적인 형태는 실제 호출 흐름을 검증한 뒤 정한다. 명령별 CRUD trait만 제공해 원자성 경계를 흩뜨리지 않는다.</p>
+    <p>도메인 상태의 필드는 숨기고 검증된 생성·변경 경로를 제공한다. 직렬화 형식, 이벤트 스키마 버전, Rust API 호환성은 각각 별도로 관리한다. 네트워크 DTO를 도메인 타입의 내부 표현에 고정하지 않는다.</p>
+  </section>
+
+  <section id="send-flow">
+    <h2>5. 메시지 한 건의 처리 흐름</h2>
+    <ol>
+      <li>서버가 사용자를 인증하고 요청을 도메인 명령으로 변환한다. 클라이언트가 보낸 발신자 ID를 인증 결과 대신 사용하지 않는다.</li>
+      <li>방·사용자·OperationId로 기존 영수증을 조회한다. 동일한 논리 명령이면 이전 결과를 반환하고, 내용이 다르면 충돌로 거절한다. 비교에는 명령 종류·대상·본문을 포함하고 재시도 시각이나 새로 생성한 ID는 포함하지 않는다.</li>
+      <li>중복이 아니면 방 상태를 읽고 코어가 멤버십, 방 상태, 본문 제한을 검증한다. 본문은 바이트 상한과 공백만 있는 메시지의 허용 여부를 정책으로 검사하며 원문을 임의로 정규화하지 않는다.</li>
+      <li>코어가 예상 버전, 메시지 변경, 다음 방 순번, 발행할 이벤트, 결과 영수증을 하나의 변경안으로 만든다.</li>
+      <li>저장 어댑터가 버전 비교, 방 상태 변경, 메시지, 이벤트 발행 대기 기록, 멱등성 영수증을 하나의 원자적 작업으로 확정한다. 같은 OperationId의 동시 요청은 고유 조건으로 판별한다.</li>
+      <li>버전 충돌이면 서버가 상태를 다시 읽고 권한도 다시 검증하여 제한된 횟수만 재시도한다. 저장 성공 뒤에만 <code>Committed</code> 결과를 응답한다.</li>
+      <li>전달 작업자가 확정된 이벤트를 각 세션으로 보낸다. 실패한 전달은 재시도하고, 클라이언트는 이벤트 식별자 또는 방 순번으로 중복을 제거한다.</li>
+    </ol>
+    <p>멱등성 조회는 반드시 인증된 사용자 범위로 제한한다. 이미 확정된 요청의 재조회는 새 전송을 만들지 않고 최소 결과 메타데이터만 반환하는 안을 제안한다. 퇴장한 사용자의 기존 영수증 접근과 보존 기간은 별도 정책으로 확정한다. 신규 명령의 권한 검사를 생략하는 통로로 사용해서는 안 된다.</p>
+    <p>영수증이 만료된 뒤에는 같은 OperationId의 중복 방지를 보장할 수 없다. 클라이언트 재시도 가능 기간과 영수증 보존 기간을 함께 정해야 한다.</p>
+  </section>
+
+  <section id="guarantees">
+    <h2>6. 일관성·장애 계약 제안</h2>
+    <table>
+      <thead><tr><th scope="col">상황</th><th scope="col">요구 동작</th></tr></thead>
+      <tbody>
+        <tr><td>같은 방의 동시 전송</td><td>확정된 RoomSequence로 순서를 정한다. 방 사이의 전역 순서는 보장하지 않는다.</td></tr>
+        <tr><td>전송과 추방의 경합</td><td>멤버십 변경도 같은 방 버전 조건에 참여한다. 추방이 먼저 확정되면 오래된 스냅샷의 전송은 충돌 후 권한 재검사에서 거절된다.</td></tr>
+        <tr><td>저장 실패</td><td>부분 변경과 성공 응답이 없어야 한다. 코어에서 만든 미확정 이벤트를 실시간 전달하지 않는다.</td></tr>
+        <tr><td>저장은 성공했으나 응답 유실</td><td>같은 OperationId로 재시도하면 기존 영수증을 반환한다. 저장 결과가 불명확한 경우도 즉시 새 명령으로 바꾸지 않는다.</td></tr>
+        <tr><td>저장 직후 프로세스 종료</td><td>영속적인 발행 대기 기록에서 전달을 재개한다. 저장과 발행 사이의 유실을 막는 outbox 또는 동등한 내구성 기록이 필요하다.</td></tr>
+        <tr><td>이벤트 중복·도착 순서 변경</td><td>전달은 중복될 수 있다. 방 순번으로 정렬·중복 제거하고 이력 동기화로 누락을 복구한다. 네트워크 도착 순서 자체를 보장하지 않는다.</td></tr>
+        <tr><td>재접속</td><td>서버가 현재 권한과 이력 공개 정책을 다시 확인한 뒤 커서 이후의 허용된 이력을 페이지 단위로 제공한다. 보존 기간을 벗어났으면 전체 재동기화 필요 상태를 반환한다.</td></tr>
+        <tr><td>느린 수신자</td><td>세션별 큐에 개수·바이트 상한을 두고 초과 시 연결 종료 후 재동기화를 요구한다. 한 세션 때문에 방 전체의 처리를 무한 대기시키지 않는다.</td></tr>
+      </tbody>
+    </table>
+    <p><code>Committed</code>는 설정한 저장 내구성 기준에 따른 확정이다. 상대방의 수신·열람은 별도 상태다. 코어 라이브러리 자체가 저장 내구성이나 종단간 exactly-once 전달을 제공하지는 않는다.</p>
+    <p>어댑터는 위 원자성 조건을 실제 저장 기술에서 입증해야 한다. 단일 트랜잭션을 지원하지 않는 저장소는 같은 의미를 제공하는 영속 로그 등의 별도 설계가 필요하다. DB 교체 가능성은 이 계약을 충족하는 범위에서 성립한다. 도메인 이벤트를 사용한다고 전체 시스템의 이벤트 소싱을 요구하는 것은 아니다.</p>
+    <p>런타임은 방별 직렬 실행 또는 저장소의 조건부 갱신으로 경합을 다룰 수 있다. 프로세스 내부의 actor만으로 여러 서버 간 단일 작성자를 보장할 수 없으므로 최종 확정 조건은 저장소에도 필요하다. 큰 방 하나의 쓰기 집중은 별도 성능 검증 대상이다.</p>
+    <p>메시지 본문과 인증 정보는 기본 로그에 남기지 않는 안을 제안한다. 큐 깊이, 충돌·재시도 수, 저장 지연, 전달 지연은 외부 실행 계층이 관측한다.</p>
+  </section>
+
+  <section id="validation">
+    <h2>7. 구현 단계와 검증 기준</h2>
+    <ol>
+      <li>미정 정책을 결정하고 명령·오류·상태 전이 표를 작성한다. 지원 범위와 제외 범위를 고정한다.</li>
+      <li>순수 도메인 타입과 검증을 구현한다. 비멤버 전송, Owner 퇴장, 잘못된 본문 등 규칙을 검증한다.</li>
+      <li>메모리 기반 참조 실행 계층에서 방 버전 조건, 멱등성, 원자적 변경 계약을 검증한다. 이는 실제 DB 내구성의 증거로 취급하지 않는다.</li>
+      <li>실제 저장 어댑터에서 동시 전송, 전송·추방 경합, 같은 키의 다른 본문, 확정 후 응답 유실, 발행 전 종료를 검증한다.</li>
+      <li>별도 서버 실행 계층에서 재접속, 전달 중복, 느린 수신자와 부하를 검증한다. 이때 처리량과 지연 목표를 정량화한다.</li>
+    </ol>
+    <p>핵심 불변식: 권한 없는 신규 메시지는 확정되지 않는다. 같은 명령의 재시도는 영수증 보존 기간 동안 새 메시지를 만들지 않는다. 방 순번은 확정 순서에서 증가한다. 실패한 변경은 부분 반영되지 않는다.</p>
+  </section>
+
+  <section id="open-decisions">
+    <h2>8. 다음 설계에서 결정할 사항</h2>
+    <table>
+      <thead><tr><th scope="col">질문</th><th scope="col">설계에 미치는 영향</th></tr></thead>
+      <tbody>
+        <tr><td>두 사용자 사이의 1:1 대화는 하나인가?</td><td>대화 생성의 고유 조건, 대화 종료·재개 의미.</td></tr>
+        <tr><td>새 멤버는 참여 이전 메시지를 볼 수 있는가? 퇴장·추방 뒤에는?</td><td>멤버십 이력, 조회 허용 범위, 재접속 동기화.</td></tr>
+        <tr><td>그룹의 초대·추방·소유권 이전 규칙은?</td><td>명령 종류, 외부 동의 검증, 권한과 상태 전이.</td></tr>
+        <tr><td>텍스트 크기, 그룹 인원, 보존·재시도 기간, 목표 처리량은?</td><td>정책 타입, 멱등성 수명, 저장 어댑터와 실행 모델 검증.</td></tr>
+        <tr><td>차단·수정·삭제·읽음·암호화를 첫 버전에 포함하는가?</td><td>추가 상태·권한·저장 계약. 특히 차단과 암호화는 초기 메시지 모델에 영향.</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section id="references">
+    <h2>9. 기술 참고</h2>
+    <p>이 문서의 계층 경계와 채팅 정책은 프로젝트를 위한 설계 제안이다. 아래 자료가 해당 채팅 구조의 정답을 규정하는 것은 아니다.</p>
+    <ul>
+      <li><a href="https://rust-lang.github.io/api-guidelines/future-proofing.html">Rust API Guidelines: Future proofing</a> — 비공개 필드와 newtype을 통한 표현 은닉의 근거.</li>
+      <li><a href="https://tokio.rs/tokio/tutorial/channels">Tokio: Channels</a> — 외부 실행 계층에서 메시지 전달과 용량 제한 큐를 사용할 때 참고.</li>
+      <li><a href="https://tokio.rs/tokio/tutorial/shared-state">Tokio: Shared state</a> — 외부 실행 계층의 상태 공유와 잠금 범위 선택에 참고. 코어의 Tokio 의존성을 의미하지 않는다.</li>
+    </ul>
+  </section>
+</article>
+</body>
+</html>
