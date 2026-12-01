@@ -1,0 +1,5 @@
+[package]
+name = "samatti"
+version = "0.1.0"
+edition = "2024"
+description = "Domain library for direct and group chat"
